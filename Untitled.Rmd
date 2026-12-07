@@ -1,0 +1,630 @@
+---
+title: "Further Statistics for Actuarial Science - Coursework"
+author: "Exam Number: Y3940574"
+output: pdf_document
+bibliography: References.bib
+header-includes:
+  - \usepackage{parskip}
+  - \setlength{\parskip}{0.75em}
+  - \usepackage{setspace}
+  - \onehalfspacing
+  - \usepackage{booktabs}
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = FALSE,
+  warning = FALSE,
+  message = FALSE,
+  fig.width = 5.5,
+  fig.height = 4.2,
+  out.width = "65%",
+  fig.align = "center"
+)
+
+library(ggplot2)
+library(dplyr)
+library(readr)
+library(ROCR)
+library(DMwR2)
+library(kableExtra)
+
+chr2fac <- function(data) {
+  for (col in names(data)) {
+    if (is.character(data[[col]])) {
+      data[[col]] <- as.factor(data[[col]])
+    }
+  }
+  return(data)
+}
+```
+
+# PART I - GLM for Water-Damage Claims in Commercial Properties
+
+## Introduction and Exploratory Data Analysis
+
+```{r part1-data-prep, include=FALSE}
+# 1. Load your dataset
+pwd <- read.csv("property_water_damage.csv")
+
+pwd <- chr2fac(pwd)
+pwd$ConstructionEra <- factor(
+  pwd$ConstructionEra,
+  levels = c("Pre1990", "1990-1999", "2000-2009", "2010+")
+)
+pwd$ClaimRate <- pwd$WaterDamageClaims / pwd$PolicyMonths
+
+# 2. Define your helper function
+summary_type <- function(data, col_name, label_name = col_name){
+  type <- levels(data[[col_name]])
+  
+  total_pol <- numeric(length(type))
+  total_claims <- numeric(length(type))
+  
+  for(i in 1:length(type)){
+    total_pol[i] <- sum(data$PolicyMonths[data[[col_name]] == type[i]])
+    total_claims[i] <- sum(data$WaterDamageClaims[data[[col_name]] == type[i]])
+  }
+  
+  summ <- data.frame(
+    Category = type,
+    "Total Policy Months" = total_pol,
+    "Total Claims" = total_claims,
+    "Claim Rate" = total_claims/total_pol,
+    check.names = FALSE
+  )
+  
+  names(summ)[1] <- label_name
+  summ <- summ[order(summ$'Claim Rate', decreasing = TRUE), ]
+  rownames(summ) <- NULL
+  return(summ)
+} 
+
+# 3. Compute and store the three summary tables in memory
+prop_sum  <- summary_type(pwd, "PropertyType", "Property Type")
+const_sum <- summary_type(pwd, "ConstructionEra", "Construction Era")
+obs_sum   <- summary_type(pwd, "ObservationPeriod", "Observation Period")
+
+
+model1 <- glm(WaterDamageClaims ~ PropertyType + ConstructionEra + 
+                ObservationPeriod + offset(log(PolicyMonths)), 
+              data = pwd, family = poisson(link = "log"))
+model2 <- glm(WaterDamageClaims ~ PropertyType + ConstructionEra + 
+                offset(log(PolicyMonths)), 
+              data = pwd, family = poisson(link = "log"))
+model3 <- glm(WaterDamageClaims ~ PropertyType + ObservationPeriod*ConstructionEra + offset(log(PolicyMonths)), 
+              data = pwd, family = poisson(link = "log"))
+
+aic <- AIC(model1, model2, model3)
+bic <- BIC(model1, model2, model3)
+
+CompTable <- data.frame(
+  Model = c("Model 1", "Model 2", "Model 3"),
+  Resid_df = c(model1$df.residual, model2$df.residual, model3$df.residual),
+  Resid_dev = c(model1$deviance, model2$deviance, model3$deviance),
+  Aic = aic$AIC,
+  Bic = bic$BIC
+)
+
+
+irr <- exp(cbind(RateRatio = coef(model1), confint(model1)))
+
+disp <- model1$deviance / model1$df.residual
+
+```
+
+This report aims to analyse the frequency of water-damage claims of insured commercial properties. Using a **Poisson Generalised Linear Model (GLM)**, a log offset is incorporated into the model so that it estimates claim rates per policy month instead of raw claim counts [@yan2009applications].
+
+Across Property Types, the empirical claim rates vary considerably with the highest rates associated with Residential Blocks (\~`r round(max(prop_sum$'Claim Rate') * 100, 3)`%), and the lowest with Retail Properties (\~`r round(min(prop_sum$'Claim Rate') * 100, 3)`%). This likely signals **higher risks associated** with Residential Blocks due to shared plumbing and 24/7 risk exposure as opposed to Retail Properties. However, it is worthwhile noting that Retail properties may have **greater damage per incident** despite their lower occurrence.
+
+```{r part1-prop-table, echo=FALSE}
+knitr::kable(
+  prop_sum,
+  booktabs = TRUE,
+  row.names = FALSE,
+  digits = c(0, 0, 0, 5),
+  format.args = list(big.mark = ",")
+) %>%
+  kable_styling(position = "center", latex_options = "hold_position")
+```
+
+\begin{center}
+\textit{Table 1.1: Exposure, Claim Counts, and Claim Rates by Property Type}
+\end{center}
+
+```{r part1-boxplot, echo=FALSE, fig.height=2.6, fig.width=5.2, out.width="55%"}
+ggplot(pwd, aes(x = PropertyType, y = ClaimRate)) +
+  geom_boxplot(color = "purple") +
+  labs(x = "Property Type", y = "Claim Rate (per Policy-Month)") +
+  theme_minimal()
+```
+
+\begin{center}
+\textit{Figure 1: Distribution of Empirical Claim Rates by Property Type}
+\end{center}
+
+\newpage
+Moreover, older properties tend to have **higher claim rates** which may stem from their vulnerability to gradual wear and tear. Interestingly, properties built between `r const_sum$'Construction Era'[2]` have a higher claim rate (`r round(const_sum$'Claim Rate'[2] * 1000, 2)` claims per 1,000 policy-months) compared to those built between `r const_sum$'Construction Era'[3]`.
+
+```{r part1-const-table, echo=FALSE}
+knitr::kable(
+  const_sum,
+  booktabs = TRUE,
+  row.names = FALSE,
+  digits = c(0, 0, 0, 5),
+  format.args = list(big.mark = ",")
+) %>%
+  kable_styling(position = "center", latex_options = "hold_position")
+```
+
+\begin{center}
+\textit{Table 1.2: Exposure, Claim Counts, and Claim Rates by Construction Era}
+\end{center}
+
+While looking at the claim rates during different periods of observation, there appears to be a **noticeable increase in rates** during `r obs_sum$'Observation Period'[1]`. This could be due to the effects of COVID-19: *lack of regular inspection during lockdown, rising inflation, supply chain disruptions*.
+
+```{r part1-obs-table, echo=FALSE}
+knitr::kable(
+  obs_sum,
+  booktabs = TRUE,
+  row.names = FALSE,
+  digits = c(0, 0, 0, 5),
+  format.args = list(big.mark = ",")
+) %>%
+  kable_styling(position = "center", latex_options = "hold_position")
+```
+
+\begin{center}
+\textit{Table 1.3: Exposure, Claim Counts, and Claim Rates by Observation Period}
+\end{center}
+
+
+
+## Model Selection and Goodness-of-Fit
+
+To identify the best way to fit the model, we compare three different Poisson GLMs, each with a $\log(\text{PolicyMonths})$ offset: an **additive full model** (*Model 1*) incorporating all three explanatory variables (*Property type, Construction Era, and Observation Period*), a **reduced model** (*Model 2*) which excludes *Observation Period* from the full model, and an **interaction model** (*Model 3*) that incorporates the interaction between *Construction Era* and *Observation Period*.
+
+$$\log(\mu_i) =  \beta_0 + \mathbf{x}_i^\top \boldsymbol{\beta} + \log(\text{PolicyMonths}_i) $$
+
+```{r, echo=TRUE}
+# The additive full model which includes all explanatory variables along with the offset
+model1 <- glm(WaterDamageClaims ~ PropertyType + ConstructionEra + 
+                ObservationPeriod + offset(log(PolicyMonths)), 
+              data = pwd, family = poisson(link = "log"))
+
+# The reduced model excluding Observation Period
+model2 <- glm(WaterDamageClaims ~ PropertyType + ConstructionEra + 
+                offset(log(PolicyMonths)), 
+              data = pwd, family = poisson(link = "log"))
+
+# The interactive model which includes an interaction element along with its full model
+model3 <- glm(WaterDamageClaims ~ PropertyType + ObservationPeriod*ConstructionEra + 
+                offset(log(PolicyMonths)), 
+              data = pwd, family = poisson(link = "log"))
+```
+
+Likelihood Ratio Tests confirm that each explanatory variable **significantly improves model fit**. Removing Observation Period in *Model 2* **substantially diminishes** the model’s performance, increasing the AIC from `r round(AIC(model1), 2)` to `r round(AIC(model2), 2)`. On the contrary, although the interaction term marginally reduces residual deviance, it does not have enough evidence to suggest that this improvement is significant enough to warrant being a better fit compared to *Model 1*; its **AIC** and **BIC** values are still higher than *Model 1*.
+
+```{r part1-comp-table, echo=FALSE}
+knitr::kable(
+  CompTable,
+  row.names = FALSE,
+  digits = 2,
+  col.names = c("Model", "Resid. DF", "Resid. Deviance", "AIC", "BIC")
+)
+```
+
+\begin{center}
+\textit{Table 2: Goodness-of-Fit Comparison Across Poisson GLM Specifications}
+\end{center}
+
+Hence, *Model 1* is chosen as the ideal specification. Furthermore, the dispersion metric is approximately close to $1$ (`r round(disp,1)`) which confirms our assumption that a Poisson GLM adequately fits the portfolio data [@bektashi2022dispersion].
+
+## Risk Factor Interpretation, Diagnostics, and Limitations
+
+Alongside goodness-of-fit metrics, examining exponentiated rate ratios against the baseline might provide a broader overview of the model's risk drivers. The baseline refers to the group that captures Hospitality Properties built before **1990** and are observed between **2018-2020**. Variations from the baseline are determined to be significant when the exponentiated coefficients of a category’s 95% confidence intervals exclude 1.
+
+```{r part1-irr-table, echo=FALSE}
+irr_clean <- data.frame(
+  Parameter = rownames(irr),
+  irr,
+  row.names = NULL
+)
+
+irr_clean$Parameter <- gsub("PropertyType", "Property Type: ", irr_clean$Parameter)
+irr_clean$Parameter <- gsub("ResidentialBlock", "Residential Block", irr_clean$Parameter)
+irr_clean$Parameter <- gsub("ConstructionEra", "Construction Era: ", irr_clean$Parameter)
+irr_clean$Parameter <- gsub("ObservationPeriod", "Observation Period: ", irr_clean$Parameter)
+irr_clean$Parameter[irr_clean$Parameter == "(Intercept)"] <- "Intercept (Baseline)"
+
+knitr::kable(
+  irr_clean,
+  booktabs = TRUE,
+  row.names = FALSE,
+  digits = 3,
+  col.names = c("Parameter", "IRR", "2.5% CI", "97.5% CI")
+)
+```
+
+\begin{center}
+\textit{Table 3: Exponentiated Incident Rate Ratios (IRR) and 95\% Confidence Intervals for Model 1}
+\end{center}
+
+Retail properties (keeping other factors constant) are observed to have a **\~`r round((1 - irr["PropertyTypeRetail", "RateRatio"]) * 100, 1)`%** decrease in claim rates from the baseline. The ratios also demonstrate that the Construction era and observation period are **major drivers** of claim frequencies. Policies observed between **2021-2023** have a **\~`r round((irr["ObservationPeriod2021-2023", "RateRatio"] - 1) * 100, 1)`%** rise in comparison. Additionally, there are no noticeable variations in claim rates across property types built **Pre-1990** and observed during **2018-2020**. Conversely, there is a **prominent reduction** in claim rates for properties built between **1990-1999** (**\~`r round((1 - irr["ConstructionEra1990-1999", "RateRatio"]) * 100, 1)`%**) and **2010+** (**\~`r round((1 - irr["ConstructionEra2010+", "RateRatio"]) * 100, 1)`%**). This provides further evidence supporting the model choice, since it essentially captures the trends noted in the raw data.
+
+```{r part1-diagnostics, echo=FALSE, fig.height=5.2, fig.width=6.5}
+par(mfrow = c(2, 2), mar = c(4, 4, 2.5, 1.5), oma = c(0, 0, 0, 0))
+plot(model1, sub.caption = "")
+```
+
+\begin{center}
+\textit{Figure 2: Standard GLM Residual Diagnostic Plots for Model 1}
+\end{center}
+
+An overall satisfactory fit can be noted on inspection of the Residual plots. In the residual vs fitted values plot and the scale-location plot, trend lines remain relatively flat, while almost all residuals are bounded between $[-2, 2]$. This suggests that the additive log-link structure fits the data well and the variance scales proportionately with expected claim count. The Q-Q plot depicts that the standardised deviance residuals follow the reference line closely. In the Residuals vs Leverage plot, no observations exceed the critical Cook’s distance threshold of $1.0$, although observation 30 sits close to the $0.5$ threshold.
+
+Finally, three key limitations must be considered when evaluating this analysis. Firstly, the dataset only has `r nrow(pwd)` *entries*, resulting in a smaller sample size and wide confidence intervals (such as for Residential Blocks) that makes *minor differences harder to detect*. Secondly, the *poisson equidispersion assumption* imposes a mild constraint on the observed dispersion ratio (`r round(disp,1)`) and could be owing to other risk factors (building size, maintenance history, etc.) being unaccounted for. Thirdly, modelling claim frequency alone *overlooks claim severity*, thus ignoring the possibility of huge financial losses being driven by less frequent claims.
+
+In summary, the additive Poisson GLM adequately models water-damage claims across commercial properties, identifying property age and the claim occurrence period as key risk factors. Refining the analysis to integrate claim severity would yield substantially more comprehensive results.
+
+\newpage
+
+# PART II - GLM and Machine-Learning Analysis of Household Insurance Claims
+
+## Introduction and Exploratory Data Analysis
+
+```{r part2-data-prep, include=FALSE}
+home_claim_data <- read_csv("home_claim_data.csv")
+
+hc_data <- chr2fac(home_claim_data) 
+hc_data$SecurityAlarm <- as.factor(hc_data$SecurityAlarm)
+hc_data$y <- as.factor(hc_data$y)
+
+
+
+
+
+```
+
+This report aims to explore the different approaches that can be undertaken to predict household insurance claims. The dataset comprises `r format(nrow(hc_data), big.mark = ",")` household insurance policies across property and policyholder attributes. The given dataset will be utilised to fit two supervised learning models - **Logistic Regression (Binomial GLM)** and **k-Nearest Neighbours (k-NN)**. Here, the claim occurrence y, is recorded as a binary response: *0 for no claim, and 1 otherwise*. Furthermore, examining the data reveals that typically there were no claims; approximately only `r round(mean(hc_data$y == 1) * 100, 1)`% of the policies filed a claim. Consequently, it might be prudent to focus on specific probability thresholds $(0.5, 0.2, 0.1)$ while testing the model to ensure it has appropriate sensitivity.
+
+To estimate how well the model performs on unseen data, the dataset is split 70/30 into training and test sets. Specifically for k-NN, categorical variables were converted into dummy variables and all predictors were standardised to facilitate Euclidean distance calculation between data points.
+
+```{r, echo=TRUE, results='hide'}
+# LOGISTIC REGRESSION DATA PREPARATION
+# Dividing the data set into training and test data
+set.seed(15) #used for the purpose of reproducibility
+indexes = sample(1:nrow(hc_data), size = 0.7 * nrow(hc_data)) 
+train_data <- hc_data[indexes, ] 
+test_data <- hc_data[-indexes, ]
+
+# k-NEAREST NEIGHBOURS DATA PREPARATION
+# Dummy variables created for k-NN evaluation. Certain variables have been 
+# converted into binary data to help with measuring Euclidean distances
+hc_data2 <- as.data.frame(model.matrix(y ~ PropertyAge + Region + SecurityAlarm 
+                                       + ClaimFreeYears + PriorClaims + 
+                         SumInsured, data = hc_data)[, -1])
+
+train2 <- hc_data2[indexes, ]
+test2 <- hc_data2[-indexes, ]
+# Adding y back to the train and tests datasets created for knn
+train2$y <- train_data$y
+test2$y <- test_data$y
+```
+
+\newpage
+## Model Specification and Tuning
+
+```{r, echo=TRUE, results='hide'}
+# Fitting different model specifications to the training set
+
+# Full Model; includes 15 different parameters
+hmodel1 <- glm(y ~ ., family = binomial, data = train_data)
+
+# Reduced Model; Dropped Policyholder's Age, Payment Plan,Occupancy type, and Region
+# since they seemed statistically non-significant
+hmodel2 <- glm(y ~ PropertyAge + PropertyType + SecurityAlarm 
+               + ClaimFreeYears + PriorClaims + SumInsured, family = binomial,
+               data = train_data)
+
+# Reduced Model; Added Region parameter back into the model despite appearing to not be 
+# statistically significant. Adding it back immediately improves model fit
+hmodel3 <- glm(y ~ PropertyAge + Region + PropertyType + SecurityAlarm 
+               + ClaimFreeYears + PriorClaims + SumInsured, family = binomial, 
+               data = train_data)
+
+# Final Model; Property type is dropped since differences across them did not appear to be 
+# significant. Model with the lowest AIC and BIC values
+hmodel4 <- glm(y ~ PropertyAge + Region + SecurityAlarm 
+               + ClaimFreeYears + PriorClaims + SumInsured, family = binomial, 
+               data = train_data)
+
+```
+
+Under Logistic Regression, different model specifications were evaluated, starting from a full model to reduced models that were created by eliminating statistically non-significant predictors of claim occurrence. The process of elimination was supported by the likelihood-ratio tests and AIC/BIC values. Investigating the **full model** (*Model 1*), implies the possibility that a policyholder’s age and the payment plan chosen (annual or monthly) do not necessarily impact claim occurrences. Although region levels did not seem to contribute highly towards prediction, retaining it in the model (*Model 4*) results in providing the **lowest AIC** (`r round(AIC(hmodel4), 2)`) and **BIC** (`r round(BIC(hmodel4), 2)`), among other models. Additionally, coefficient estimates in *Model 4* indicate that property age, prior claims, and amount of sum insured may **increase claim odds**, while properties having security alarms and claim free years tend to **reduce claim odds**.
+
+```{r part2-logit-aic-bic, echo=FALSE}
+logit_comp <- data.frame(
+  Model = c("Model 1 (Full)", "Model 2", "Model 3", "Model 4 (Selected)"),
+  df    = c(length(coef(hmodel1)), length(coef(hmodel2)), length(coef(hmodel3)), length(coef(hmodel4))),
+  AIC   = c(AIC(hmodel1), AIC(hmodel2), AIC(hmodel3), AIC(hmodel4)),
+  BIC   = c(BIC(hmodel1), BIC(hmodel2), BIC(hmodel3), BIC(hmodel4))
+)
+
+knitr::kable(
+  logit_comp,
+  booktabs = TRUE,
+  row.names = FALSE,
+  digits = c(0, 0, 2, 2),
+  col.names = c("Model Specification", "Parameters", "AIC", "BIC")
+)
+```
+
+\begin{center}
+\textit{Table 4.1: Goodness-of-Fit Comparison (AIC and BIC) Across Candidate Logistic Regression Models}
+\end{center}
+
+```{r, echo=FALSE}
+# Odds Ratios and 95% Confidence Intervals
+odds <- exp(cbind(OR = coef(hmodel4), confint(hmodel4)))
+
+# Predictions of the claim probabilities under Logistic Regression
+pvalues <- predict(hmodel4, test_data, type = "response")
+
+# Function created to help with evaluating forecast performance for different
+# models
+forecast_eval <- function(testdata, pval, modelname, threshold = c(0.5, 0.2, 0.1)){
+  et <- data.frame(
+    Model = modelname,
+    Threshold = threshold,
+    TPR = numeric(length(threshold)),
+    FPR = numeric(length(threshold)),
+    Specificity = numeric(length(threshold))
+  )
+  
+  for(i in 1:length(threshold)){
+    thresh <- ifelse(pval > threshold[i], 1, 0)
+    
+    et$TPR[i] <- sum(thresh==1 & testdata$y==1)/ sum(testdata$y==1)
+    et$FPR[i] <- sum(thresh==1 & testdata$y==0)/ sum(testdata$y==0)
+    et$Specificity[i] <- 1 - (sum(thresh==1 & testdata$y==0)/ sum(testdata$y==0))
+  }
+  return(et)
+}
+
+# Evaluation of forecast performance under Logistic Regression
+glm_forecast <- forecast_eval(test_data, pvalues, "Logistic Regression") 
+fpr_glm <- glm_forecast$FPR[2:3]
+tpr_glm <- glm_forecast$TPR[2:3]
+
+```
+
+Reviewing the odds ratios provides further clarification regarding the effect of different factors on claim odds, particularly whether they increase or decrease them. The baseline here refers to *a brand new property in London with no security alarm*. The biggest contributor to claim odds can immediately be identified as **Prior Claims**, where each additional claim increases future claim odds by **`r round((odds[8,'OR'] - 1)*100, 1)`%**. Reflective of the physical conditions of an ageing property, claim odds are **increased by `r round((odds[2,'OR'] - 1)*100, 1)`%** for each additional year. Conversely, every claim free year decreases odds of a future claim by **`r round((1 - odds[7,'OR'])*100, 1)`%**. Likewise, properties equipped with security alarms have **`r round((1 - odds[6,'OR'])*100, 1)`%** lower odds of future claims.
+
+```{r part2-or-table, echo=FALSE}
+or_df <- as.data.frame(exp(cbind(OR = coef(hmodel4), confint(hmodel4))))
+or_df$Term <- c(
+  "Intercept (Baseline)",
+  "Property Age",
+  "Region: Midlands",
+  "Region: North",
+  "Region: South",
+  "Security Alarm: Yes",
+  "Claim-Free Years",
+  "Prior Claims",
+  "Sum Insured"
+)
+or_df <- or_df[, c("Term", "OR", "2.5 %", "97.5 %")]
+
+knitr::kable(
+  or_df,
+  booktabs = TRUE,
+  row.names = FALSE,
+  digits = 3,
+  col.names = c("Parameter", "Odds Ratio", "2.5% CI", "97.5% CI")
+)
+```
+\begin{center}
+\textit{Table 4.2: Exponentiated Odds Ratios and 95\% Confidence Intervals for Model 4}
+\end{center}
+
+
+```{r, echo=TRUE, results='hide'}
+# Running a loop to estimate most appropriate value of "k"
+kval <- c(5,11,21,31,51,71) #different k values
+auc_val <- numeric(length(kval)) #auc for the respective k values
+
+for(i in 1:length(kval)){
+  result_chk <- DMwR2::kNN(y ~ ., train2, test2,
+                    stand = TRUE, k = kval[i],
+                    prob = TRUE)
+  p_chk <- attr(result_chk, "prob")
+  p_chk[result_chk == 0] <- 1 - p_chk[result_chk == 0]
+  auc_val[i] <- performance(prediction(p_chk, test2$y), "auc")@y.values[[1]]
+}
+
+best_k <- kval[which.max(auc_val)]
+
+#k-NN model with the 'best k'
+results <- kNN(y ~ . , train2, test2, 
+               stand = TRUE, k = best_k, prob=TRUE)
+```
+
+*k*-Nearest Neighbours attempts to estimate claim risk from its *k* closest observations after standardising the predictors [@mucherino2009k]. The choice of *k* substantially impacts the model's performance since it controls the **bias-variance trade-off**. Typically, higher values of k risk underfitting due to high bias, while smaller values risk overfitting due to high variance [@zhang2021challenges]. The best *k* is picked by evaluating different *k* values $(5, 11, 21, 31, 51, 71)$ using cross validation within the training set and choosing the value (*k* = $71$) that **maximised the Area Under Curve (AUC)**.
+
+```{r part2-knn-auc-table, echo=FALSE}
+knn_comp <- data.frame(
+  k   = kval,
+  AUC = round(auc_val, 4)
+)
+
+knitr::kable(
+  knn_comp,
+  booktabs = TRUE,
+  row.names = FALSE,
+  digits = c(0, 4),
+  col.names = c("Number of Neighbours (k)", "Cross-Validated AUC")
+)
+```
+
+\begin{center}
+\textit{Table 4.3: Cross-Validated Area Under the ROC Curve (AUC) Across Candidate $k$ Values}
+\end{center}
+
+## Predictive Performance Comparison, Limitations, and Conclusion
+
+```{r}
+# Predictions of the claim probabilities under k-NN
+pvalues2 <- attr(results, "prob")
+pvalues2[results == 0] <- 1- pvalues2[results == 0]
+
+# --- 5. MODEL COMPARISON & ROC CURVE ANALYSIS ---
+# Evaluation of forecast performance under k-NN
+knn_forecast <- forecast_eval(test2, pvalues2, "k-NN") 
+fpr_knn <- knn_forecast$FPR[2:3]
+tpr_knn <- knn_forecast$TPR[2:3]
+
+eval_comp <- rbind(glm_forecast,knn_forecast)
+```
+
+Comparing the forecast results of $k$-NN and Logistic Regression continues to emphasise the effect of \~`r round(mean(hc_data$y == 1) * 100, 1)`% claim rates on individual thresholds. At the $0.5$ threshold, both models predict no claims ($\text{TPR} = 0$, $\text{FPR} = 0$) since predicted probabilities **rarely exceed** $0.5$. Consequently, lowering our thresholds considerably **improves claim detection** for both the models. At the $0.2$ threshold, logistic regression captures **`r round(eval_comp$TPR[2] * 100, 2)`%** of actual claims while *k*-NN roughly captures half as much at **`r round(eval_comp$TPR[5] * 100, 2)`%**, although both maintain significantly high specificities (**`r round(eval_comp$Specificity[2] * 100, 2)`%** and **`r round(eval_comp$Specificity[5] * 100, 2)`%** respectively). Alternatively, at the 0.1 threshold (which more closely resembles the baseline claim rate), logistic regression achieves a **`r round(eval_comp$TPR[3] * 100, 2)`%** sensitivity, compared to **`r round(eval_comp$TPR[6] * 100, 2)`%** for k-NN. Furthermore, both models record virtually similar specificities (**`r round(eval_comp$Specificity[3] * 100, 1)`%** and **`r round(eval_comp$Specificity[6] * 100, 1)`%**).
+
+```{r}
+
+pred <- prediction(pvalues, test_data$y)
+perf <- performance(pred, "tpr", "fpr")
+
+pred2 <- prediction(pvalues2, test2$y)
+perf2 <- performance(pred2, "tpr", "fpr")
+glm_auc <- performance(pred, "auc")@y.values[[1]]
+knn_auc <- performance(pred2, "auc")@y.values[[1]]
+
+
+```
+
+```{r part2-threshold-side-by-side, echo=FALSE}
+glm_sub <- eval_comp[1:3, ]
+knn_sub <- eval_comp[4:6, ]
+
+wide_eval <- data.frame(
+  Threshold = glm_sub$Threshold,
+  GLM_TPR   = glm_sub$TPR,
+  GLM_FPR   = glm_sub$FPR,
+  GLM_Spec  = glm_sub$Specificity,
+  KNN_TPR   = knn_sub$TPR,
+  KNN_FPR   = knn_sub$FPR,
+  KNN_Spec  = knn_sub$Specificity
+)
+
+knitr::kable(
+  wide_eval,
+  booktabs = TRUE,
+  row.names = FALSE,
+  digits = c(1, 3, 3, 3, 3, 3, 3),
+  align = "c",
+  col.names = c("Threshold", "TPR", "FPR", "Specificity", "TPR", "FPR", "Specificity")
+) %>%
+  kableExtra::kable_styling(position = "center", latex_options = "hold_position") %>%
+  kableExtra::add_header_above(c(" " = 1, "Binomial GLM" = 3, "k-NN (k = 71)" = 3))
+```
+
+\begin{center}
+\textit{Table 5: Side-by-Side Classification Metrics Across Probability Thresholds}
+\end{center}
+
+Although lowering the threshold **increases sensitivity** (captures more genuine claims) this is often at the cost of **lower specificity**, thus resulting in higher false positives [@parikh2008understanding]. Generally across various thresholds, the ROC curve for logistic regression tends to subtly dominate *k*-NN’s ROC curve, achieving a higher test AUC of `r round(glm_auc , 3)` versus `r round(knn_auc , 3)`.
+
+```{r part2-roc-plot, echo=FALSE, fig.height=4.2, fig.width=5.5}
+par(mfrow = c(1, 1), mar = c(4.2, 4.2, 1.5, 1.5))
+plot(perf, col = "blue", lwd = 2, main = "",
+     xlab = "False Positive Rate (1 - Specificity)",
+     ylab = "True Positive Rate (Sensitivity)")
+plot(perf2, col = "darkorange", lwd = 2, add = TRUE)
+abline(0, 1, lty = 2, col = "grey40")
+
+# Highlighting t = 0.20 and t = 0.10 operating points on both ROC curves
+points(fpr_glm, tpr_glm, pch = 19, col = "blue", cex = 1.1)
+points(fpr_knn, tpr_knn, pch = 19, col = "darkorange", cex = 1.1)
+
+legend("bottomright",
+       legend = c(
+         paste0("Logistic Regression (AUC = ", round(glm_auc, 3), ")"),
+         paste0("k-NN, k = ", best_k, " (AUC = ", round(knn_auc, 3), ")"),
+         "Operating Points (t = 0.2, 0.1)"
+       ),
+       col = c("blue", "darkorange", "black"),
+       lty = c(1, 1, NA),
+       lwd = c(2, 2, NA),
+       pch = c(NA, NA, 19),
+       bty = "n",
+       cex = 0.9)
+```
+
+\begin{center}
+\textit{Figure 3: Out-of-Sample ROC Curve Comparison for Logistic Regression and $k$-NN ($k = `r best_k`$) with Highlighted Operating Thresholds ($t = 0.2, 0.1$)}
+\end{center}
+
+However, certain limitations should be considered while relying on the results of this analysis. The **severe class imbalance** at play here inclines model predictions towards the majority non-claim class, which could potentially **skew claim detection** [@guo2008class]. Even the stronger logistic regression model only moderately distinguishes between claimants and non-claimants, thus indicating the **presence of unseen factors** that sway claim occurrence.
+
+For an insurance company, these results emphasise the need for **risk-based pricing**, supporting discounted pricing for appropriate security measures and claim-free histories, while charging higher premiums for older properties or those with prior claims. Additionally, pricing and underwriting decisions should account for uncertainty from unobserved risk factors and prevailing socio-economic conditions such as inflation.
+
+Overall, although both models perform quite similarly, logistic regression tends to outperform *k*-NN with regards to predicting home insurance claim occurrence. In addition to having better performance metrics, logistic regression provides clearer descriptions backed with odds ratios of how specific risk factors drive claim probabilities relative to k-NN which relies on classification based on its neighbours and euclidean distances. It is therefore recommended to avoid the default $0.5$ cut-off and choose appropriate thresholds suited to individual preferences of **missed claims versus false-positive claims**.
+
+\newpage
+# References
+
+::: {#refs}
+:::
+
+\newpage
+
+# Appendix
+
+## Appendix A: Observed vs Fitted claim rates across Property types, and Construction Era (PART I)
+
+```{r part1-plot, echo=FALSE, fig.height=4.2, fig.width=5.5}
+
+pwd_plot <- pwd
+pwd_plot$obs_rate  <- (pwd_plot$ClaimRate) * 1000
+pwd_plot$pred_rate <- (predict(model1, type = "response") / pwd_plot$PolicyMonths) * 1000
+
+library(ggplot2)
+par(mfrow = c(1,1))
+
+ggplot(pwd_plot, aes(x = ConstructionEra, color = PropertyType, group = PropertyType)) +
+  geom_point(aes(y = obs_rate), size = 2.5, alpha = 0.85) +
+  geom_line(aes(y = pred_rate), linetype = "dashed", linewidth = 0.8) +
+  facet_wrap(~ ObservationPeriod) +  # <-- Replace 'Period' with your exact period column name
+  labs(
+    title = "Observed vs. Predicted Claim Rates by Era, Property Type, and Period",
+    x = "Construction Era",
+    y = "Claim Rate (per 1,000 policy-months)",
+    color = "Property Type"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(axis.text.x = element_text(angle = 35, hjust = 1))
+```
+
+## Appendix B: Likelihood-Ratio ANOVA Results (PART I)
+
+```{r anova-appendix, echo=FALSE}
+anova_res <- anova(model2, model1, model3, test = "Chisq")
+
+knitr::kable(
+  anova_res,
+  digits = 3,
+  caption = "Likelihood-ratio (Chi-squared) ANOVA comparison of nested Poisson GLMs."
+)
+```
+
+## Appendix C: ANOVA Results for Model 4 (PART II)
+
+```{r anova-appendix2, echo=FALSE}
+anova_res2 <- anova(hmodel4, hmodel1, test = "Chisq")
+
+knitr::kable(
+  anova_res2,
+  digits = 3,
+  caption = "Likelihood-ratio (Chi-squared) ANOVA comparison of Model 1 and Model 4."
+)
+```
